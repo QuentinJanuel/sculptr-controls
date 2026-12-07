@@ -7,7 +7,7 @@ import {
   type ControlAction,
   type HostControls,
 } from "@sculptr/sdk";
-import { remapPairs, type Delivery } from "./index.ts";
+import { remapPairs, sharedKeys, type Controls, type CustomControl, type Delivery } from "./index.ts";
 
 /**
  * The remap, and in particular its second half.
@@ -40,7 +40,7 @@ function controls(overrides: Partial<Record<ControlAction, readonly string[]>> =
 }
 
 /** The pairs as `{ from: to }`, which is what they mean. */
-function mapOf(bindings: HostControls, delivery: Delivery = "dom"): Record<number, number> {
+function mapOf(bindings: Controls, delivery: Delivery = "dom"): Record<number, number> {
   const out: Record<number, number> = {};
   for (const pair of remapPairs(bindings, delivery)) out[Math.floor(pair / 256)] = pair % 256;
   return out;
@@ -211,4 +211,104 @@ test("both routes leave a player's own keyboard bindings working", () => {
     const map = mapOf(controls({ cancel: ["KeyU", "PadButton0"] }), delivery);
     assert.equal(map[85], VK.z, `${delivery} should still map U onto Z`);
   }
+});
+
+test("a key bound to two actions maps to the first and presses the other through its private key", () => {
+  // Z does confirm (listed first) and cancel (its own) too.
+  const bound = controls({ confirm: ["ShiftLeft", "KeyZ"] });
+  const map = mapOf(bound);
+  assert.equal(map[VK.z], VK.shift, "Z maps to the first action");
+  assert.equal(map[PRIVATE.cancel], VK.z, "cancel is reachable through its private key");
+  assert.deepEqual(
+    [...sharedKeys(bound)].map(([code, slots]) => [code, slots.map((slot) => slot.name)]),
+    [["KeyZ", ["cancel"]]],
+  );
+});
+
+test("a shared key never gets two map entries", () => {
+  const pairs = remapPairs(controls({ confirm: ["ShiftLeft", "KeyZ"] }));
+  const from = pairs.map((p) => Math.floor(p / 256));
+  assert.equal(new Set(from).size, from.length);
+});
+
+test("an installed game gets only the first action of a shared key", () => {
+  const map = mapOf(controls({ confirm: ["ShiftLeft", "KeyZ"] }), "message");
+  assert.equal(map[PRIVATE.cancel], undefined);
+});
+
+test("no shared keys, no extra private keys", () => {
+  assert.equal(sharedKeys(controls()).size, 0);
+});
+
+// -- custom actions ------------------------------------------------------------------------------
+
+const C = 67;
+/** F20 upwards: the custom actions' private keys, after the built-ins' F13-F19. */
+const CUSTOM_PRIVATE = [131, 132, 133, 134, 135];
+
+function withCustom(...custom: CustomControl[]): Controls {
+  return { ...controls(), custom };
+}
+
+test("a custom action maps its keys onto the key the game reads and retires that key", () => {
+  const map = mapOf(withCustom({ key: "KeyX", bindings: ["KeyC"] }));
+  assert.equal(map[C], VK.x, "C should press X");
+  assert.equal(map[VK.x], 0, "and X, moved off, should stop working");
+});
+
+test("a custom action with nothing bound leaves its game key alone", () => {
+  // The player has not moved anything, so there is nothing to retire.
+  const map = mapOf(withCustom({ key: "KeyX", bindings: [] }));
+  assert.equal(map[VK.x], undefined);
+});
+
+test("a custom action that keeps its own key keeps it working", () => {
+  const map = mapOf(withCustom({ key: "KeyX", bindings: ["KeyX", "KeyC"] }));
+  assert.equal(map[VK.x], VK.x);
+  assert.equal(map[C], VK.x);
+});
+
+test("a custom action's game key bound to a built-in is not retired", () => {
+  const bound = { ...withCustom({ key: "KeyX", bindings: ["KeyC"] }), cancel: ["KeyX"] };
+  const map = mapOf(bound);
+  assert.equal(map[VK.x], VK.z, "X now shoots");
+  assert.equal(map[C], VK.x);
+});
+
+test("custom actions get their own private keys, after the built-ins'", () => {
+  const map = mapOf(
+    withCustom({ key: "KeyX", bindings: ["PadButton0"] }, { key: "KeyC", bindings: ["PadButton1"] }),
+  );
+  assert.equal(map[CUSTOM_PRIVATE[0]!], VK.x);
+  assert.equal(map[CUSTOM_PRIVATE[1]!], C);
+  assert.equal(map[VK.x], 0, "a pad-only custom action retires its key on the dom route");
+});
+
+test("an installed game presses a pad-bound custom action's own key and keeps it", () => {
+  const map = mapOf(withCustom({ key: "KeyX", bindings: ["PadButton0"] }), "message");
+  assert.notEqual(map[VK.x], 0);
+  assert.equal(map[CUSTOM_PRIVATE[0]!], undefined);
+});
+
+test("a key shared with a custom action presses it through its private key", () => {
+  const bound = withCustom({ key: "KeyX", bindings: ["KeyZ"] });
+  const map = mapOf(bound);
+  assert.equal(map[VK.z], VK.z, "Z stays on cancel, which comes first");
+  assert.equal(map[CUSTOM_PRIVATE[0]!], VK.x, "and also presses X through F20");
+  assert.equal(map[VK.x], 0);
+  assert.deepEqual(
+    [...sharedKeys(bound)].map(([code, slots]) => [code, slots.map((slot) => slot.privateKey)]),
+    [["KeyZ", ["F20"]]],
+  );
+  assert.equal(mapOf(bound, "message")[CUSTOM_PRIVATE[0]!], undefined);
+});
+
+test("custom actions past the private-key budget are ignored rather than sharing a key", () => {
+  const many = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH"].map((key) => ({
+    key,
+    bindings: ["PadButton0"],
+  }));
+  const map = mapOf(withCustom(...many));
+  assert.equal(map[72], undefined, "the sixth action has no private key, so it maps nothing");
+  assert.equal(map[CUSTOM_PRIVATE[4]!], 71);
 });

@@ -113,23 +113,112 @@ const PRIVATE_KEYS: Readonly<Record<ControlAction, string>> = {
   retry: "F19",
 };
 
-export function remapPairs(controls: HostControls, delivery: Delivery = "dom"): number[] {
+/** The private keys of the player's custom actions, in order. Both engines map up to F24, which is
+ *  what caps the host at five custom actions; any past these are ignored. */
+const CUSTOM_PRIVATE_KEYS = ["F20", "F21", "F22", "F23", "F24"] as const;
+
+/** An action the player added in the host: `key` is the key the game reads. */
+export interface CustomControl {
+  readonly key: string;
+  readonly bindings: readonly string[];
+}
+
+/** The controls as the host sends them, custom actions included. Hosts that predate them send
+ *  none. */
+export type Controls = HostControls & { readonly custom?: readonly CustomControl[] };
+
+/**
+ * One thing a key can do: the seven built-ins, then the player's custom actions.
+ *
+ * `retire` says whether the game's own key should go dead when nothing is bound to it any more. Yes
+ * for a built-in, whose key the player can only have moved off. For a custom action only once the
+ * player bound something to it: until then they have not moved anything, and its key -- which may
+ * well be another action's destination in some other game -- is left alone.
+ */
+export interface Slot {
+  readonly name: string;
+  readonly key: string;
+  readonly bindings: readonly string[];
+  readonly privateKey: string;
+  readonly retire: boolean;
+}
+
+export function slots(controls: Controls): Slot[] {
+  return [
+    ...CONTROL_ACTIONS.map((action) => ({
+      name: action,
+      key: CANONICAL_CONTROL_KEYS[action],
+      bindings: controls[action],
+      privateKey: PRIVATE_KEYS[action],
+      retire: true,
+    })),
+    ...(controls.custom ?? []).slice(0, CUSTOM_PRIVATE_KEYS.length).map((custom, index) => ({
+      name: custom.key,
+      key: custom.key,
+      bindings: custom.bindings,
+      privateKey: CUSTOM_PRIVATE_KEYS[index]!,
+      retire: custom.bindings.length > 0,
+    })),
+  ];
+}
+
+/**
+ * Keys bound to more than one action: each key's actions after the first.
+ *
+ * `keyboard_set_map` is one entry per physical key, so a key bound to two actions can only be mapped
+ * onto one of them (the first, in slot order). The rest are pressed by the host's own key events,
+ * through their private keys -- see `extraKeys` -- which only exists where the host sees the keyboard.
+ */
+export function sharedKeys(controls: Controls): Map<string, Slot[]> {
+  const first = new Set<string>();
+  const extra = new Map<string, Slot[]>();
+  for (const slot of slots(controls)) {
+    for (const code of slot.bindings) {
+      if (isPadBinding(code) || !gameMakerKey(code)) continue;
+      if (!first.has(code)) first.add(code);
+      else extra.set(code, [...(extra.get(code) ?? []), slot]);
+    }
+  }
+  return extra;
+}
+
+export function remapPairs(controls: Controls, delivery: Delivery = "dom"): number[] {
   const pairs: number[] = [];
+  /** The physical keys already mapped: a second action on the same key must not add a second entry
+   *  for it, which would make the later one win silently. */
+  const mapped = new Set<number>();
   /** Every physical key the player bound to anything, so the suppression pass can tell a key that
    *  moved from a key that is still in use. */
   const bound = new Set<number>();
 
-  for (const action of CONTROL_ACTIONS) {
-    const to = gameMakerKey(CANONICAL_CONTROL_KEYS[action]);
+  for (const slot of slots(controls)) {
+    const to = gameMakerKey(slot.key);
     // `0` is `gameMakerKey` saying it has no number for this key. A destination of 0 would mean
     // "discard", so an action whose canonical key it cannot name has to be skipped rather than
     // mapped onto nothing -- that would silently disable the action for every game.
     if (!to) continue;
-    for (const code of controls[action]) {
+    for (const code of slot.bindings) {
       const from = gameMakerKey(code);
       if (!from) continue;
-      pairs.push(from * 256 + to);
       bound.add(from);
+      if (mapped.has(from)) continue;
+      mapped.add(from);
+      pairs.push(from * 256 + to);
+    }
+  }
+
+  // The actions that share a key with an earlier one are pressed through their private keys, which
+  // the host's key events drive (installed games have no such events, so they only get the first).
+  if (delivery === "dom") {
+    for (const shared of sharedKeys(controls).values()) {
+      for (const slot of shared) {
+        const to = gameMakerKey(slot.key);
+        const from = gameMakerKey(slot.privateKey);
+        if (!to || !from || mapped.has(from)) continue;
+        mapped.add(from);
+        pairs.push(from * 256 + to);
+        bound.add(from);
+      }
     }
   }
 
@@ -150,16 +239,17 @@ export function remapPairs(controls: HostControls, delivery: Delivery = "dom"): 
   // So it keeps what was measured working: press the key the game reads, and leave that key alive.
   // The cost is that unbinding a key does not stop it working on an installed game -- a smaller
   // fault than a control that does nothing, and the only known limitation of this feature.
-  for (const action of CONTROL_ACTIONS) {
-    if (!controls[action].some(isPadBinding)) continue;
-    const to = gameMakerKey(CANONICAL_CONTROL_KEYS[action]);
+  for (const slot of slots(controls)) {
+    if (!slot.bindings.some(isPadBinding)) continue;
+    const to = gameMakerKey(slot.key);
     if (!to) continue;
     if (delivery === "dom") {
       // A key of the pad's own, pointed at the key the game reads. The canonical key is deliberately
       // not marked bound, so it is retired below unless the player kept it.
-      const from = gameMakerKey(PRIVATE_KEYS[action]);
+      const from = gameMakerKey(slot.privateKey);
       if (from) {
-        pairs.push(from * 256 + to);
+        if (!mapped.has(from)) pairs.push(from * 256 + to);
+        mapped.add(from);
         bound.add(from);
       }
     } else {
@@ -173,9 +263,9 @@ export function remapPairs(controls: HostControls, delivery: Delivery = "dom"): 
   // doing what it used to. A key they *did* bind already has an entry above and must not be
   // discarded -- including the overwhelmingly common case of a key still bound to its own action,
   // whose entry is simply the identity.
-  for (const action of CONTROL_ACTIONS) {
-    const canonical = gameMakerKey(CANONICAL_CONTROL_KEYS[action]);
-    if (!canonical || bound.has(canonical)) continue;
+  for (const slot of slots(controls)) {
+    const canonical = gameMakerKey(slot.key);
+    if (!slot.retire || !canonical || bound.has(canonical)) continue;
     pairs.push(canonical * 256);
   }
 
@@ -287,20 +377,31 @@ export default createMod((mod) => {
    *
    * By looking for the canvas, because that is the thing that actually matters: a key event is only
    * a key press if it is dispatched where the engine is listening. The host running the game itself
-   * means the mod's JavaScript and the canvas share a document; an installed game means the mod runs
+   * means the canvas is in the mod's page (or the page framing it); an installed game means the mod runs
    * in a window of its own and the game is another process entirely.
    */
   let delivery: Delivery = "dom";
 
 
+  /** The game's canvas, or null. In the *parent* document: a host may evaluate mods in a hidden
+   *  same-origin iframe of their own (Fruit Pie does), whose `document` has no canvas and whose
+   *  `window` never hears a key. At the top level `parent` is the window itself. */
+  function gameCanvas(): HTMLCanvasElement | null {
+    if (typeof window === "undefined") return null;
+    try {
+      return window.parent.document.querySelector("canvas");
+    } catch {
+      return null; // a cross-origin parent
+    }
+  }
+
   function resolveDelivery(): Delivery {
-    const canvas = typeof document === "undefined" ? null : document.querySelector("canvas");
-    return canvas ? "dom" : "message";
+    return gameCanvas() ? "dom" : "message";
   }
 
   function push(): void {
     if (!live) return;
-    mod.send("map", remapPairs(mod.getPlayer().controls, delivery).join(","));
+    mod.send("map", remapPairs(mod.getPlayer().controls as Controls, delivery).join(","));
   }
 
   // -- the controller ------------------------------------------------------------------------------
@@ -316,23 +417,27 @@ export default createMod((mod) => {
 
   function rebuild(): void {
     releaseAll();
-    const controls = mod.getPlayer().controls;
+    const controls = mod.getPlayer().controls as Controls;
     const next = new Map<string, string>();
-    for (const action of CONTROL_ACTIONS) {
-      // The action's private key, whichever route the press takes. What differs between routes is
-      // only how it is *spelled*: a `KeyboardEvent.code` for one, a virtual-key number for the
-      // other. Both are kept as strings so one map and one held-count serve both.
-      // Which key, and how it is spelled: a `KeyboardEvent.code` where the press is a real event,
-      // a virtual-key number where it travels as a message.
-      const code =
-        delivery === "dom" ? PRIVATE_KEYS[action] : CANONICAL_CONTROL_KEYS[action];
-      const key = delivery === "dom" ? code : String(gameMakerKey(code));
+    for (const slot of slots(controls)) {
+      // Which key, and how it is spelled: the private key as a `KeyboardEvent.code` where the press
+      // is a real event, the game's key as a virtual-key number where it travels as a message. Both
+      // are kept as strings so one map and one held-count serve both.
+      const key = delivery === "dom" ? slot.privateKey : String(gameMakerKey(slot.key));
       if (key === "0") continue;
-      for (const code of controls[action]) {
+      for (const code of slot.bindings) {
         if (isPadBinding(code)) next.set(code, key);
       }
     }
     bindings = next;
+    extraKeys = new Map(
+      delivery === "dom"
+        ? [...sharedKeys(controls)].map(([code, shared]) => [
+            code,
+            shared.map((slot) => slot.privateKey),
+          ])
+        : [],
+    );
   }
 
   /**
@@ -352,8 +457,10 @@ export default createMod((mod) => {
       mod.send("key", String(Number(key) * 2 + (down ? 1 : 0)));
       return;
     }
-    const target = document.querySelector("canvas");
+    const target = gameCanvas();
     if (!target) return;
+    // The canvas's own realm's constructor, which may not be this one (see `gameCanvas`).
+    const { KeyboardEvent } = target.ownerDocument.defaultView ?? window;
     target.dispatchEvent(
       new KeyboardEvent(down ? "keydown" : "keyup", { code: key, bubbles: true, cancelable: true }),
     );
@@ -362,6 +469,10 @@ export default createMod((mod) => {
   function press(code: string): void {
     const key = bindings.get(code);
     if (key === undefined) return;
+    pressKey(key);
+  }
+
+  function pressKey(key: string): void {
     const count = held.get(key) ?? 0;
     held.set(key, count + 1);
     if (count === 0) sendKey(key, true);
@@ -370,6 +481,10 @@ export default createMod((mod) => {
   function lift(code: string): void {
     const key = bindings.get(code);
     if (key === undefined) return;
+    liftKey(key);
+  }
+
+  function liftKey(key: string): void {
     const count = held.get(key) ?? 0;
     if (count <= 1) {
       held.delete(key);
@@ -377,6 +492,38 @@ export default createMod((mod) => {
       return;
     }
     held.set(key, count - 1);
+  }
+
+  // -- keys that do several things ---------------------------------------------------------------
+
+  /** Physical key -> the private keys of the extra actions it also drives (emulated games only). */
+  let extraKeys = new Map<string, string[]>();
+  let listening = false;
+
+  function onKey(event: KeyboardEvent): void {
+    // Only the player's own key presses: the ones dispatched here for the pad are not, and a held
+    // key's auto-repeat is not a new press.
+    if (!event.isTrusted || event.repeat) return;
+    const keys = extraKeys.get(event.code);
+    if (!keys) return;
+    const down = event.type === "keydown";
+    for (const key of keys) {
+      if (down) pressKey(key);
+      else liftKey(key);
+    }
+  }
+
+  function listen(): void {
+    const canvas = gameCanvas();
+    if (listening || delivery !== "dom" || !canvas) return;
+    listening = true;
+    // On the canvas, not a window: the mod's own window may be a frame no key ever reaches, and the
+    // canvas is where the game hears keys -- so typing in a text field beside it presses nothing.
+    canvas.addEventListener("keydown", onKey);
+    canvas.addEventListener("keyup", onKey);
+    // A key released after focus left never reports it, which would leave the extra actions held for
+    // good -- and the engine has already let go of them.
+    canvas.addEventListener("blur", releaseAll);
   }
 
   function releaseAll(): void {
@@ -413,6 +560,7 @@ export default createMod((mod) => {
   mod.on("ready", () => {
     live = true;
     delivery = resolveDelivery();
+    listen();
     rebuild();
     push();
     // Started here rather than at activate, and this is not a detail. `activate()` runs twice for
