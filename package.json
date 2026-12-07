@@ -39,6 +39,6 @@
     "vite": "^8.3.0"
   },
   "dependencies": {
-    "@sculptr/sdk": "^2.16.0"
+    "@sculptr/sdk": "^2.18.1"
   }
 }
